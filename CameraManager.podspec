@@ -8,7 +8,7 @@ Pod::Spec.new do |s|
   s.author           = { "torrao" => "rtorrao@imaginarycloud.com" }
   s.source           = { :git => "https://github.com/imaginary-cloud/CameraManager.git", :tag => "5.1.3" }
   s.social_media_url = 'http://www.imaginarycloud.com/'
-  s.platform         = :ios, '9.0'
+  s.platform         = :ios, '11.0'
   s.pod_target_xcconfig = { "SWIFT_VERSION" => "5.2" }
   s.swift_version    = '5.2'
   s.source_files     = 'Sources/CameraManager.swift'

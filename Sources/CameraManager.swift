@@ -797,7 +797,8 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, UIGest
      The signature for a handler.
      The success value is the string representation of a scanned QR code, if any.
      */
-    public typealias QRCodeDetectionHandler = (Result<String, Error>) -> Void
+    public typealias QRCodeDetectionResult = (code: String, image: UIImage)
+    public typealias QRCodeDetectionHandler = (Result<QRCodeDetectionResult, Error>) -> Void
     
     /**
      Start detecting QR codes.
@@ -806,23 +807,41 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, UIGest
         guard let captureSession = self.captureSession
             else { return }
         
-        let output = AVCaptureMetadataOutput()
+        let metadataOutput = AVCaptureMetadataOutput()
+        let videoDataOutput = AVCaptureVideoDataOutput()
         
-        guard captureSession.canAddOutput(output)
+        guard captureSession.canAddOutput(metadataOutput),
+              captureSession.canAddOutput(videoDataOutput)
             else { return }
         
         qrCodeDetectionHandler = handler
         
         sessionQueue.async {
             captureSession.beginConfiguration()
-            captureSession.addOutput(output)
+            
+            captureSession.addOutput(metadataOutput)
             // Note: The object types must be set after the output was added to the capture session.
-            output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
-            assert(captureSession.inputs.count ?? 0 > 0, "Error: output.availableMetadataObjectTypes is available only after adding input.")
-            output.metadataObjectTypes = types.filter { output.availableMetadataObjectTypes.contains($0) }
+            assert(captureSession.inputs.count > 0, "Error: output.availableMetadataObjectTypes is available only after adding input.")
+            metadataOutput.metadataObjectTypes = types.filter { metadataOutput.availableMetadataObjectTypes.contains($0) }
+            
+            captureSession.addOutput(videoDataOutput)
+                            // 设置视频数据输出的像素格式，便于UIImage转换
+            videoDataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            if let connection = videoDataOutput.connection(with: AVMediaType.video),
+               connection.isEnabled {
+                if connection.isVideoOrientationSupported {
+                    connection.videoOrientation = self._currentCaptureVideoOrientation()
+                }
+            }
+            
+            self.synchronizer = AVCaptureDataOutputSynchronizer(dataOutputs: [videoDataOutput, metadataOutput])
+            self.synchronizer.setDelegate(self, queue: DispatchQueue(label: "synchronizedDataQueue"))
+            
             captureSession.commitConfiguration()
         }
-        qrOutput = output //add this line, for removing when stopped
+        
+        qrImageOutput = videoDataOutput
+        qrOutput = metadataOutput //add this line, for removing when stopped
     }
     
     /**
@@ -830,11 +849,16 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, UIGest
      */
     open func stopQRCodeDetection() {
         qrCodeDetectionHandler = nil
+        synchronizer = nil
         
         if let output = qrOutput {
             captureSession?.removeOutput(output)
         }
+        if let output = qrImageOutput {
+            captureSession?.removeOutput(output)
+        }
         qrOutput = nil
+        qrImageOutput = nil
     }
     
     /**
@@ -846,6 +870,8 @@ open class CameraManager: NSObject, AVCaptureFileOutputRecordingDelegate, UIGest
      The stored meta data output; used to detect QR codes.
      */
     open private(set) var qrOutput: AVCaptureMetadataOutput?
+    open private(set) var qrImageOutput: AVCaptureVideoDataOutput?
+    private var synchronizer: AVCaptureDataOutputSynchronizer!
     
     /**
      Check if the device rotation is locked
@@ -2130,23 +2156,62 @@ extension PHPhotoLibrary {
     }
 }
 
-extension CameraManager: AVCaptureMetadataOutputObjectsDelegate {
-    /**
-     Called when a QR code is detected.
-     */
-    public func metadataOutput(_: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from _: AVCaptureConnection) {
-        // Check if there is a registered handler.
-        guard let handler = qrCodeDetectionHandler
-            else { return }
+//extension CameraManager: AVCaptureMetadataOutputObjectsDelegate {
+//    /**
+//     Called when a QR code is detected.
+//     */
+//    public func metadataOutput(_: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from _: AVCaptureConnection) {
+//        // Check if there is a registered handler.
+//        guard let handler = qrCodeDetectionHandler
+//            else { return }
+//        
+//        // Get the detection result.
+//        let stringValues = metadataObjects
+//            .compactMap { $0 as? AVMetadataMachineReadableCodeObject }
+//            .compactMap { $0.stringValue }
+//        
+//        guard let stringValue = stringValues.first
+//            else { return }
+//        
+//        handler(.success(stringValue))
+//    }
+//}
+
+extension CameraManager: AVCaptureDataOutputSynchronizerDelegate {
+    // MARK: - AVCaptureDataOutputSynchronizerDelegate
+    public func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                                       didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection) {
         
-        // Get the detection result.
+        // 获取同步的元数据
+        guard let metadataOutput = self.qrOutput, let synchronizedMetadata = synchronizedDataCollection.synchronizedData(for: metadataOutput) as? AVCaptureSynchronizedMetadataObjectData else {
+            return
+        }
+        let metadataObjects = synchronizedMetadata.metadataObjects
         let stringValues = metadataObjects
             .compactMap { $0 as? AVMetadataMachineReadableCodeObject }
             .compactMap { $0.stringValue }
+        guard let stringValue = stringValues.first else { return }
         
-        guard let stringValue = stringValues.first
-            else { return }
+        // 获取同步的视频数据
+        guard let videoDataOutput = self.qrImageOutput, let synchronizedVideoData = synchronizedDataCollection.synchronizedData(for: videoDataOutput) as? AVCaptureSynchronizedSampleBufferData else {
+            return
+        }
+        let videoSampleBuffer = synchronizedVideoData.sampleBuffer
+        guard let image = imageFromSampleBuffer(videoSampleBuffer) else { return  }
         
-        handler(.success(stringValue))
+        // Check if there is a registered handler.
+        guard let handler = qrCodeDetectionHandler else { return }
+        // Get the detection result.
+        DispatchQueue.main.async {
+            handler(.success((stringValue, image)))
+        }
+    }
+    // 辅助函数：将 CMSampleBuffer 转换为 UIImage
+    func imageFromSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> UIImage? {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let context = CIContext() // 可以在类中声明为单例以提高效率
+        guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return nil }
+        return UIImage(cgImage: cgImage)
     }
 }
